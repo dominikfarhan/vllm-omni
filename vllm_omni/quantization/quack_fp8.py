@@ -127,17 +127,23 @@ def quack_scaled_fp8_mm(
     scale_b: torch.Tensor,
     out_dtype: torch.dtype,
     bias: torch.Tensor | None = None,
+    *,
+    out: torch.Tensor | None = None,
+    alpha: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
     gemm = _load_quack()
     if gemm is None:
         return None
-    out = torch.empty(a.shape[0], b.shape[1], device=a.device, dtype=out_dtype)
-    alpha = scale_a.reshape(1).float() * scale_b.reshape(1).float()
+    if out is None:
+        out = torch.empty(a.shape[0], b.shape[1], device=a.device, dtype=out_dtype)
+    if alpha is None:
+        alpha = scale_a.reshape(1).float() * scale_b.reshape(1).float()
     gemm.gemm(a, b, out=out, bias=bias, alpha=alpha, tuned=True)
     return out
 
 
 _valid_scale_ptrs: set[tuple[int, int]] = set()
+_static_alpha_cache: dict[tuple[int, int], torch.Tensor] = {}
 
 
 def _scales_valid(scale_a: torch.Tensor, scale_b: torch.Tensor) -> bool:
@@ -163,40 +169,68 @@ def _scales_valid(scale_a: torch.Tensor, scale_b: torch.Tensor) -> bool:
     return ok
 
 
-@torch.library.custom_op("vllm_omni::quack_fp8_scaled_mm", mutates_args=())
+def _resolve_alpha(
+    scale_a: torch.Tensor,
+    scale_b: torch.Tensor,
+    *,
+    static_scales: bool,
+) -> torch.Tensor | None:
+    if static_scales:
+        key = (scale_a.data_ptr(), scale_b.data_ptr())
+        alpha = _static_alpha_cache.get(key)
+        if alpha is not None:
+            return alpha
+        if not _scales_valid(scale_a, scale_b):
+            return None
+        alpha = scale_a.reshape(1).float() * scale_b.reshape(1).float()
+        _static_alpha_cache[key] = alpha
+        return alpha
+    if not _scales_valid(scale_a, scale_b):
+        return None
+    return scale_a.reshape(1).float() * scale_b.reshape(1).float()
+
+
+def _has_static_scales(kernel: object) -> bool:
+    config = getattr(kernel, "config", None)
+    act_scale = getattr(getattr(config, "activation_quant_key", None), "scale", None)
+    weight_scale = getattr(getattr(config, "weight_quant_key", None), "scale", None)
+    return bool(getattr(act_scale, "static", False) and getattr(weight_scale, "static", False))
+
+
+@torch.library.custom_op("vllm_omni::quack_fp8_scaled_mm", mutates_args=("out",))
 def _quack_fp8_scaled_mm(
     a: torch.Tensor,
     b: torch.Tensor,
     scale_a: torch.Tensor,
     scale_b: torch.Tensor,
-    out_dtype: torch.dtype,
+    out: torch.Tensor,
     bias: torch.Tensor | None = None,
-) -> torch.Tensor:
+    static_scales: bool = False,
+) -> None:
     """Keep scale validation and runtime fallback inside one opaque graph node."""
-    if scale_a.numel() == 1 and scale_b.numel() == 1 and _scales_valid(scale_a, scale_b):
-        try:
-            out = quack_scaled_fp8_mm(a, b, scale_a, scale_b, out_dtype, bias)
-            if out is not None:
-                return out
-        except Exception as exc:  # noqa: BLE001
-            # warning_once caches its arguments. An exception retains traceback
-            # frames, including the failed GEMM's input and output tensors.
-            logger.warning_once("Quack FP8 GEMM failed (%s); using FlashInfer.", str(exc))
+    if scale_a.numel() == 1 and scale_b.numel() == 1:
+        alpha = _resolve_alpha(scale_a, scale_b, static_scales=static_scales)
+        if alpha is not None:
+            try:
+                if quack_scaled_fp8_mm(a, b, scale_a, scale_b, out.dtype, bias, out=out, alpha=alpha) is not None:
+                    return
+            except Exception as exc:  # noqa: BLE001
+                # warning_once caches its arguments. An exception retains traceback
+                # frames, including the failed GEMM's input and output tensors.
+                logger.warning_once("Quack FP8 GEMM failed (%s); using FlashInfer.", str(exc))
 
     # Use the same fallback as FlashInferFP8ScaledMMLinearKernel, without
     # passing its Python instance through the custom-op schema. Unpopulated
     # scales also take this path: FlashInfer tolerates the profiling sentinel.
     from vllm.utils.flashinfer import flashinfer_scaled_fp8_mm
 
-    out = flashinfer_scaled_fp8_mm(a, b, out_dtype=out_dtype, scale_a=scale_a, scale_b=scale_b, bias=bias)
-    # FlashInfer's separate bias add may promote the dtype. Both branches must
-    # match the fake kernel's output metadata, including with an FP32 bias.
-    return out.to(out_dtype)
+    fallback = flashinfer_scaled_fp8_mm(a, b, out_dtype=out.dtype, scale_a=scale_a, scale_b=scale_b, bias=bias)
+    out.copy_(fallback)
 
 
 @_quack_fp8_scaled_mm.register_fake
-def _quack_fp8_scaled_mm_fake(a, b, scale_a, scale_b, out_dtype, bias=None):
-    return torch.empty(a.shape[0], b.shape[1], device=a.device, dtype=out_dtype)
+def _quack_fp8_scaled_mm_fake(a, b, scale_a, scale_b, out, bias=None, static_scales=False):
+    return None
 
 
 def install_quack_fp8_patch() -> None:
@@ -216,7 +250,10 @@ def install_quack_fp8_patch() -> None:
         return
 
     def apply_scaled_mm(self, *, A, B, out_dtype, As, Bs, bias, output_shape):  # noqa: N803
-        return _quack_fp8_scaled_mm(A, B, As, Bs, out_dtype, bias).view(*output_shape)
+        # Allocate output outside the custom op so Inductor plans/reuses the buffer.
+        out = torch.empty((A.shape[0], B.shape[1]), device=A.device, dtype=out_dtype)
+        _quack_fp8_scaled_mm(A, B, As, Bs, out, bias, _has_static_scales(self))
+        return out.view(*output_shape)
 
     apply_scaled_mm._omni_quack_patched = True
     FlashInferFP8ScaledMMLinearKernel.apply_scaled_mm = apply_scaled_mm

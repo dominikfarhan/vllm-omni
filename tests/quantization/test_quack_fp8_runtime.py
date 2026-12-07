@@ -67,6 +67,7 @@ def quack_dispatch(monkeypatch):
     monkeypatch.setattr(quack_fp8, "quack_enabled", lambda: True)
     monkeypatch.setattr(quack_fp8, "_gemm_interface", SimpleNamespace(gemm=gemm_mock))
     monkeypatch.setattr(quack_fp8, "_valid_scale_ptrs", set())
+    monkeypatch.setattr(quack_fp8, "_static_alpha_cache", {})
     monkeypatch.setattr(quack_fp8, "logger", Mock())
     monkeypatch.setitem(
         sys.modules,
@@ -88,7 +89,7 @@ def quack_dispatch(monkeypatch):
             output_shape=(2, a.shape[0] // 2, b.shape[1]),
         )
 
-    return SimpleNamespace(forward=forward, gemm=gemm_mock, fallback=fallback_mock)
+    return SimpleNamespace(forward=forward, kernel=kernel, gemm=gemm_mock, fallback=fallback_mock)
 
 
 @pytest.fixture
@@ -134,9 +135,63 @@ def test_scale_validation_does_not_recompile_for_each_layer(quack_dispatch, comp
                 out = compiled(a, b, scale_a, scale_b, bias, out_dtype)
                 torch.testing.assert_close(out, expected.to(out_dtype).view(2, 2, 6))
     assert len(graphs) == 1
+    assert any(node.target is torch.empty for node in graphs[0].graph.nodes)
     assert any(node.target == torch.ops.vllm_omni.quack_fp8_scaled_mm.default for node in graphs[0].graph.nodes)
     assert quack_dispatch.gemm.call_count == 10
     quack_dispatch.fallback.assert_not_called()
+
+
+def _scale_config(*, act_static: bool, weight_static: bool):
+    return SimpleNamespace(
+        activation_quant_key=SimpleNamespace(scale=SimpleNamespace(static=act_static)),
+        weight_quant_key=SimpleNamespace(scale=SimpleNamespace(static=weight_static)),
+    )
+
+
+def test_static_scales_cache_alpha_and_skip_sentinels(quack_dispatch, compile_fullgraph):
+    quack_dispatch.kernel.config = _scale_config(act_static=True, weight_static=True)
+    compile_fn, graphs = compile_fullgraph
+    compiled = compile_fn(quack_dispatch.forward)
+    with torch.inference_mode():
+        a, b = _fp8_inputs()
+        sentinel_a, sentinel_b = torch.tensor([torch.finfo(torch.float32).min]), torch.ones(1)
+        out = compiled(a, b, sentinel_a, sentinel_b)
+        torch.testing.assert_close(out, torch.full((2, 2, 6), -7, dtype=torch.bfloat16))
+        assert not quack_fp8._static_alpha_cache
+
+        sentinel_a.fill_(0.25)
+        sentinel_b.fill_(0.5)
+        pairs = [(sentinel_a, sentinel_b)] + [(torch.tensor([float(i + 1)]), torch.tensor([0.5])) for i in range(2)]
+        for _ in range(2):
+            for scale_a, scale_b in pairs:
+                expected = ((a.float() @ b.float()) * scale_a * scale_b).to(torch.bfloat16)
+                out = compiled(a, b, scale_a, scale_b)
+                torch.testing.assert_close(out, expected.view(2, 2, 6))
+
+    assert len(graphs) == 1
+    assert len(quack_fp8._static_alpha_cache) == len(pairs)
+    alphas = [call.kwargs["alpha"] for call in quack_dispatch.gemm.call_args_list]
+    assert len(alphas) == 2 * len(pairs)
+    for idx in range(len(pairs)):
+        assert alphas[idx] is alphas[idx + len(pairs)]
+
+
+def test_dynamic_scales_recompute_alpha_in_place(quack_dispatch, compile_fullgraph):
+    quack_dispatch.kernel.config = _scale_config(act_static=False, weight_static=True)
+    compile_fn, graphs = compile_fullgraph
+    compiled = compile_fn(quack_dispatch.forward)
+    with torch.inference_mode():
+        a, b = _fp8_inputs()
+        scale_a, scale_b = torch.tensor([1.0]), torch.tensor([0.5])
+        out1 = compiled(a, b, scale_a, scale_b)
+        torch.testing.assert_close(out1, ((a.float() @ b.float()) * 0.5).to(torch.bfloat16).view(2, 2, 6))
+
+        scale_a.fill_(4.0)
+        out2 = compiled(a, b, scale_a, scale_b)
+        torch.testing.assert_close(out2, ((a.float() @ b.float()) * 2.0).to(torch.bfloat16).view(2, 2, 6))
+
+    assert len(graphs) == 1
+    assert not quack_fp8._static_alpha_cache
 
 
 def test_compiled_dispatch_rechecks_invalid_scales_after_loading(quack_dispatch, compile_fullgraph):
@@ -197,7 +252,7 @@ def test_failed_gemm_logging_releases_tensors(monkeypatch):
 
     references = []
 
-    def failing_gemm(a, b, scale_a, scale_b, out_dtype, bias):
+    def failing_gemm(a, b, scale_a, scale_b, out_dtype, bias=None, *, out=None, alpha=None):
         temporary = torch.empty_like(a)
         references.append(weakref.ref(temporary))
         raise RuntimeError("test autotuning failure")
@@ -207,6 +262,7 @@ def test_failed_gemm_logging_releases_tensors(monkeypatch):
 
     monkeypatch.setattr(quack_fp8, "quack_scaled_fp8_mm", failing_gemm)
     monkeypatch.setattr(quack_fp8, "_scales_valid", lambda *args: True)
+    monkeypatch.setattr(quack_fp8, "_static_alpha_cache", {})
     monkeypatch.setattr(quack_fp8, "logger", init_logger("quack-retention-test"))
     monkeypatch.setitem(sys.modules, "vllm.utils.flashinfer", SimpleNamespace(flashinfer_scaled_fp8_mm=fallback))
     _print_warning_once.cache_clear()
@@ -215,7 +271,8 @@ def test_failed_gemm_logging_releases_tensors(monkeypatch):
             a, b = torch.ones(4, 8), torch.ones(8, 6)
             scale = torch.ones(1)
             for _ in range(8):
-                out = quack_fp8._quack_fp8_scaled_mm(a, b, scale, scale, torch.bfloat16)
+                out = torch.empty(4, 6, dtype=torch.bfloat16)
+                quack_fp8._quack_fp8_scaled_mm(a, b, scale, scale, out)
                 assert out.shape == (4, 6)
         gc.collect()
         assert len(references) == 8
@@ -241,15 +298,20 @@ def test_compiled_dispatch_falls_back_for_non_scalar_scales(quack_dispatch, comp
 
 @pytest.mark.parametrize("valid_scales", [False, True])
 @pytest.mark.parametrize("with_bias", [False, True])
-def test_dispatch_custom_op_contract(quack_dispatch, valid_scales, with_bias):
+@pytest.mark.parametrize("static_scales", [False, True])
+def test_dispatch_custom_op_contract(quack_dispatch, valid_scales, with_bias, static_scales):
     a, b = _fp8_inputs()
     # opcheck's CPU mutation checker uses allclose, which does not support FP8.
     # The compile tests above exercise real FP8 inputs with these same mocks.
     a, b = a.float(), b.float()
     scale_a = torch.tensor([0.25 if valid_scales else torch.finfo(torch.float32).min])
     scale_b = torch.tensor([0.5])
+    out = torch.zeros((a.shape[0], b.shape[1]), dtype=torch.bfloat16)
     bias = torch.arange(6, dtype=torch.float32) if with_bias else None
-    torch.library.opcheck(quack_fp8._quack_fp8_scaled_mm, (a, b, scale_a, scale_b, torch.bfloat16, bias))
+    torch.library.opcheck(
+        quack_fp8._quack_fp8_scaled_mm,
+        (a, b, scale_a, scale_b, out, bias, static_scales),
+    )
 
 
 def test_warmup_matches_inference_weight_layout(monkeypatch):
